@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pixel Editor</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; padding: 8px; box-sizing: border-box; height: 100vh; height: 100dvh; display: flex; flex-direction: column;
+    background: #223; color: #fff; font: 16px system-ui, sans-serif; text-align: center;
+    /* no double-tap zoom, text highlighting or long-press menus while tapping around */
+    touch-action: manipulation; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
+  /* swipeable strips: centred when they fit, scroll sideways when they don't */
+  .row { display: flex; flex: none; gap: 6px; align-items: center; overflow-x: auto; padding: 4px; scrollbar-width: thin; }
+  .row > * { flex: none; }
+  .row > :first-child { margin-left: auto; }
+  .row > :last-child { margin-right: auto; }
+  /* left-aligned so Undo and Redo don't move when options appear beside them */
+  #actions > :first-child { margin-left: 0; }
+  #actions > #clear { margin: 0 0 0 auto; }
+  #bar { background: #334; margin: 0 -8px -8px; padding: 8px; }
+  #bar > button { min-width: 72px; min-height: 68px; flex-direction: column; font-size: 14px; }
+  button { font: inherit; display: inline-flex; align-items: center; justify-content: center; gap: 4px; }
+  svg { width: 28px; height: 28px; flex: none; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  [hidden] { display: none !important; }
+  button { min-height: 48px; padding: 4px 12px; border: 2px solid #667; border-radius: 8px; background: #445; color: #fff; cursor: pointer; }
+  button[aria-pressed=true] { background: #fc3; border-color: #fff; color: #000; }
+  button:disabled { opacity: .4; cursor: default; }
+  #palette button { width: 44px; min-height: 44px; padding: 0; }
+  #palette button[aria-pressed=true] { border: 4px solid #fff; outline: 2px solid #000; }
+  #color { width: 56px; height: 44px; }
+  /* the board is the biggest square that fits in whatever space the buttons leave */
+  #stage { flex: 1; min-width: 0; min-height: min(256px, 90vw); container-type: size; display: grid; place-content: center; }
+  #board { position: relative; width: 100cqmin; height: 100cqmin; }
+  #board > * { position: absolute; inset: 0; width: 100%; height: 100%; }
+  canvas { image-rendering: pixelated; touch-action: none; cursor: crosshair;
+    background: repeating-conic-gradient(#e2e2e9 0 25%, #e8e8ee 0 50%) 0 0 / calc(200% / var(--n)) calc(200% / var(--n)); }
+  #grid { pointer-events: none; background-size: calc(100% / var(--n)) calc(100% / var(--n));
+    background-image: linear-gradient(to right, #0003 1px, transparent 1px), linear-gradient(to bottom, #0003 1px, transparent 1px); }
+  #board > #sel { inset: auto; box-sizing: border-box; border: 2px dashed #000; outline: 2px dashed #fff; pointer-events: none; }
+  #board > [hidden] { display: none; }
+</style>
+
+<div class="row" id="sizes"><span>Size:</span></div>
+<div class="row" id="actions">
+  <button id="undo">Undo</button>
+  <button id="redo">Redo</button>
+  <button id="filled" aria-pressed="false" hidden>Filled</button>
+  <button id="copy" hidden>Copy</button>
+  <button id="paste" hidden>Paste</button>
+  <button id="clear">Clear</button>
+</div>
+<div id="stage"><div id="board">
+  <canvas id="canvas" aria-label="Drawing area"></canvas>
+  <div id="grid"></div>
+  <div id="sel" hidden></div>
+</div></div>
+<div class="row" id="palette"><input type="color" id="color" aria-label="Pick any color" value="#000000"></div>
+<div class="row" id="bar">
+  <button id="save">Save</button>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const canvas = $('canvas'), ctx = canvas.getContext('2d');
+const SIZES = [8, 16, 32, 64, 128];
+const TOOLS = { pencil: 'Pencil', eraser: 'Eraser', fill: 'Fill', line: 'Line',
+  rect: 'Box', ellipse: 'Circle', select: 'Select', pick: 'Pick' };
+const ICONS = {
+  pencil: 'M4 20l1-5L16 4l4 4L9 19zM14 6l4 4',
+  eraser: 'M8 20l-5-5L14 4l7 7-9 9zM8 10l7 7M8 20h13',
+  fill: 'M11 3l8 8-8 8-8-8zM3 11h16M21 15c3 4 0 6 0 6s-3-2 0-6',
+  line: 'M5 19L19 5',
+  rect: 'M4 5h16v14H4z',
+  ellipse: 'M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18',
+  select: 'M4 8V4h4M16 4h4v4M20 16v4h-4M8 20H4v-4M11 4h2M11 20h2M4 11v2M20 11v2',
+  pick: 'M14 4l6 6M17 7l-10 10-4 4 1-5L14 6M15 3l6 6',
+  filled: 'M4 5h16v14H4zM7 8h10v8H7zM7 12h10',
+  copy: 'M9 9h11v11H9zM5 15H4V4h11v1',
+  paste: 'M9 4H5v17h14V4h-4M9 2h6v4H9z',
+  clear: 'M4 7h16M9 7V4h6v3M6 7l1 14h10l1-14M10 11v6M14 11v6',
+  save: 'M12 3v12M7 10l5 5 5-5M4 21h16',
+  undo: 'M9 5L4 10l5 5M4 10h10a6 6 0 0 1 0 12h-2',
+  redo: 'M15 5l5 5-5 5M20 10H10a6 6 0 0 0 0 12h2',
+};
+const addIcon = (b, name) => b.insertAdjacentHTML('afterbegin', `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${ICONS[name]}"/></svg>`);
+const KEYS = { b: 'pencil', e: 'eraser', f: 'fill', l: 'line', r: 'rect', c: 'ellipse', s: 'select', i: 'pick' };
+const COLORS = ['#000000', '#ffffff', '#888888', '#e6261f', '#ff8c1a', '#ffe11a', '#37c837', '#146b2e',
+  '#27c4f5', '#2455e6', '#8a2be2', '#ff69b4', '#8b5a2b', '#ffcc99'];
+
+// pixels: n*n numbers in ImageData byte order (ABGR); 0 is transparent
+let n, px, undos, redos, tool = 'pencil', drag = null, sel = null, clip = null;
+
+const toNum = hex => { const v = parseInt(hex.slice(1), 16);
+  return (0xff000000 | (v & 255) << 16 | v & 0xff00 | v >> 16) >>> 0; };
+const toHex = c => '#' + [c, c >> 8, c >> 16].map(v => (v & 255).toString(16).padStart(2, '0')).join('');
+
+const plot = (a, n, x, y, c) => { if (x >= 0 && y >= 0 && x < n && y < n) a[y * n + x] = c; };
+const box = (a, b) => ({ x: Math.min(a.x, b.x), y: Math.min(a.y, b.y),
+  w: Math.abs(a.x - b.x) + 1, h: Math.abs(a.y - b.y) + 1 });
+
+function line(a, n, p, q, c) {
+  const steps = Math.max(Math.abs(q.x - p.x), Math.abs(q.y - p.y)) || 1;
+  for (let i = 0; i <= steps; i++)
+    plot(a, n, Math.round(p.x + (q.x - p.x) * i / steps), Math.round(p.y + (q.y - p.y) * i / steps), c);
+}
+
+function shape(a, n, kind, p, q, c, filled) {
+  const { x, y, w, h } = box(p, q);
+  const inside = (i, j) => i >= 0 && j >= 0 && i < w && j < h &&
+    (kind === 'rect' || ((i + .5) * 2 / w - 1) ** 2 + ((j + .5) * 2 / h - 1) ** 2 <= 1);
+  for (let j = 0; j < h; j++) for (let i = 0; i < w; i++)
+    if (inside(i, j) && (filled || !(inside(i - 1, j) && inside(i + 1, j) && inside(i, j - 1) && inside(i, j + 1))))
+      plot(a, n, x + i, y + j, c);
+}
+
+function flood(a, n, p, c) {
+  const from = a[p.y * n + p.x], todo = [p.y * n + p.x];
+  if (from === c) return;
+  while (todo.length) {
+    const i = todo.pop();
+    if (a[i] !== from) continue;
+    a[i] = c;
+    if (i % n) todo.push(i - 1);
+    if (i % n < n - 1) todo.push(i + 1);
+    if (i >= n) todo.push(i - n);
+    if (i < n * n - n) todo.push(i + n);
+  }
+}
+
+function grab(a, n, { x, y, w, h }) {
+  const data = new Uint32Array(w * h);
+  for (let j = 0; j < h; j++) data.set(a.subarray((y + j) * n + x, (y + j) * n + x + w), j * w);
+  return { w, h, data };
+}
+
+// pastes centred on p; see-through pixels leave the picture underneath alone
+function stamp(a, n, { w, h, data }, p) {
+  for (let j = 0; j < h; j++) for (let i = 0; i < w; i++)
+    if (data[j * w + i]) plot(a, n, p.x - (w >> 1) + i, p.y - (h >> 1) + j, data[j * w + i]);
+}
+
+function render() {
+  ctx.putImageData(new ImageData(new Uint8ClampedArray(px.buffer), n, n), 0, 0);
+  $('sel').hidden = !sel;
+  if (sel) for (const [k, v] of [['left', sel.x], ['top', sel.y], ['width', sel.w], ['height', sel.h]])
+    $('sel').style[k] = v / n * 100 + '%';
+  $('copy').hidden = !sel;
+  $('paste').hidden = !clip;
+  $('filled').hidden = tool !== 'rect' && tool !== 'ellipse';
+  $('undo').disabled = !undos.length;
+  $('redo').disabled = !redos.length;
+  for (const b of document.querySelectorAll('[data-tool]')) b.setAttribute('aria-pressed', b.dataset.tool === tool);
+  $('paste').setAttribute('aria-pressed', tool === 'paste');
+  for (const b of document.querySelectorAll('[data-size]')) b.setAttribute('aria-pressed', +b.dataset.size === n);
+  for (const b of document.querySelectorAll('[data-color]')) b.setAttribute('aria-pressed', b.dataset.color === $('color').value);
+}
+
+function autosave() {
+  try { localStorage['pixel-' + n] = JSON.stringify(Array.from(px)); localStorage['pixel-size'] = n; }
+  catch { /* storage blocked or full: drawing still works, Save picture still works */ }
+}
+
+// every size keeps its own picture, so switching sizes never loses work
+function setSize(size) {
+  n = size; undos = []; redos = []; sel = null; drag = null;
+  px = new Uint32Array(n * n);
+  try { const old = JSON.parse(localStorage['pixel-' + n]); if (old.length === n * n) px.set(old); } catch {}
+  canvas.width = canvas.height = n;
+  $('board').style.setProperty('--n', n);
+  $('grid').hidden = n > 32;
+  try { localStorage['pixel-size'] = n; } catch {}
+  render();
+}
+
+function remember(before) {
+  if (px.every((v, i) => v === before[i])) return;
+  undos.push(before);
+  if (undos.length > 100) undos.shift();
+  redos = [];
+  autosave();
+}
+
+function travel(from, to) {
+  if (drag || !from.length) return;
+  to.push(px);
+  px = from.pop();
+  autosave(); render();
+}
+
+function setTool(t) { tool = t; if (t !== 'select') sel = null; render(); }
+function copy() { if (sel) { clip = grab(px, n, sel); render(); } }
+function paste() { if (clip) setTool('paste'); }
+
+const at = e => {
+  const r = canvas.getBoundingClientRect(), f = v => Math.max(0, Math.min(n - 1, Math.floor(v * n)));
+  return { x: f((e.clientX - r.left) / r.width), y: f((e.clientY - r.top) / r.height) };
+};
+
+function move(p) {
+  const color = tool === 'eraser' ? 0 : toNum($('color').value);
+  if (tool === 'pencil' || tool === 'eraser') line(px, n, drag.last, p, color);
+  else if (tool === 'select') sel = box(drag.start, p);
+  else if (tool !== 'fill') {
+    px = drag.before.slice(); // redraw the preview from a clean copy
+    if (tool === 'paste') stamp(px, n, clip, p);
+    else if (tool === 'line') line(px, n, drag.start, p, color);
+    else shape(px, n, tool, drag.start, p, color, $('filled').getAttribute('aria-pressed') === 'true');
+  }
+  drag.last = p;
+  render();
+}
+
+canvas.oncontextmenu = e => e.preventDefault();
+canvas.onpointerdown = e => {
+  if (e.button || drag) return;
+  const p = at(e);
+  if (tool === 'pick') {
+    const c = px[p.y * n + p.x];
+    if (c) { $('color').value = toHex(c); setTool('pencil'); }
+    return;
+  }
+  canvas.setPointerCapture(e.pointerId);
+  drag = { id: e.pointerId, start: p, last: p, before: px.slice() };
+  if (tool === 'fill') flood(px, n, p, toNum($('color').value));
+  move(p);
+};
+canvas.onpointermove = e => { if (drag?.id === e.pointerId) move(at(e)); };
+canvas.onpointerup = canvas.onpointercancel = e => {
+  if (drag?.id !== e.pointerId) return;
+  remember(drag.before);
+  drag = null;
+  render();
+};
+
+const button = (parent, text, onclick, data) => {
+  const b = document.createElement('button');
+  b.textContent = text; b.onclick = onclick; Object.assign(b.dataset, data);
+  $(parent).append(b);
+  return b;
+};
+for (const s of SIZES) button('sizes', s + '×' + s, () => { if (!drag) setSize(s); }, { size: s });
+for (const [t, text] of Object.entries(TOOLS)) {
+  const b = button('bar', text, () => setTool(t), { tool: t });
+  addIcon(b, t); $('save').before(b);
+}
+for (const id of ['undo', 'redo', 'filled', 'copy', 'paste', 'clear', 'save']) addIcon($(id), id);
+$('filled').onclick = () => $('filled').setAttribute('aria-pressed', $('filled').getAttribute('aria-pressed') !== 'true');
+for (const c of COLORS) {
+  const b = button('palette', '', () => { $('color').value = c; render(); }, { color: c });
+  b.style.background = c; b.setAttribute('aria-label', 'Color ' + c);
+}
+$('color').oninput = () => render();
+$('copy').onclick = copy;
+$('paste').onclick = paste;
+$('undo').onclick = () => travel(undos, redos);
+$('redo').onclick = () => travel(redos, undos);
+$('clear').onclick = () => { if (drag) return; const before = px; px = new Uint32Array(n * n); remember(before); render(); };
+$('save').onclick = () => {
+  const out = document.createElement('canvas'), o = out.getContext('2d');
+  out.width = out.height = n * Math.ceil(512 / n); // upscaled so it isn't tiny when opened
+  o.imageSmoothingEnabled = false;
+  o.drawImage(canvas, 0, 0, out.width, out.height);
+  const a = document.createElement('a');
+  a.href = out.toDataURL(); a.download = `pixel-art-${n}x${n}.png`; a.click();
+};
+
+onkeydown = e => {
+  const k = e.key.toLowerCase();
+  if (e.ctrlKey || e.metaKey) {
+    const run = { c: copy, v: paste, y: $('redo').onclick, z: e.shiftKey ? $('redo').onclick : $('undo').onclick }[k];
+    if (run) { e.preventDefault(); run(); }
+  } else if (k === 'escape') setTool('pencil');
+  else if (KEYS[k]) setTool(KEYS[k]);
+};
+
+let last = 16;
+try { if (SIZES.includes(+localStorage['pixel-size'])) last = +localStorage['pixel-size']; } catch {}
+setSize(last);
+
+// self-check: open index.html#test and read the tab title
+if (location.hash === '#test') {
+  const grid = f => { const a = new Uint32Array(16); f(a); return a.join(''); };
+  const p = (x, y) => ({ x, y });
+  const checks = [
+    grid(a => line(a, 4, p(0, 0), p(3, 3), 1)) === '1000010000100001',
+    grid(a => shape(a, 4, 'rect', p(3, 3), p(0, 0), 1, false)) === '1111100110011111',
+    grid(a => shape(a, 4, 'rect', p(0, 0), p(3, 3), 1, true)) === '1111111111111111',
+    grid(a => shape(a, 4, 'ellipse', p(0, 0), p(3, 3), 1, false)) === '0110100110010110',
+    grid(a => { line(a, 4, p(1, 0), p(1, 3), 1); flood(a, 4, p(0, 0), 2); }) === '2100210021002100',
+    grid(a => { a[0] = 1; stamp(a, 4, grab(a, 4, { x: 0, y: 0, w: 2, h: 2 }), p(3, 3)); }) === '1000000000100000',
+    toHex(toNum('#12abef')) === '#12abef',
+  ];
+  document.title = checks.every(Boolean) ? 'PASS' : 'FAIL ' + checks.map(Number).join('');
+}
+</script>
+</html>
